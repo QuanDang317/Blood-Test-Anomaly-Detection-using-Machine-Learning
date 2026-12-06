@@ -187,3 +187,86 @@ def test_cli_and_api_end_to_end_with_pca_reconstruction(tmp_path: Path, capsys) 
     assert r_ok.json()["model_name"] == "pca_reconstruction"
     assert r_ok.json()["label"] == "normal"
 
+
+def test_fastapi_streaming_chunked_payload_limit_without_content_length(tmp_path: Path) -> None:
+    model_path = tmp_path / "chunk_model.joblib"
+    cli_main(
+        [
+            "train",
+            "--data-path",
+            str(DATA_PATH),
+            "--model",
+            "pca_reconstruction",
+            "--model-out",
+            str(model_path),
+            "--seed",
+            "42",
+        ]
+    )
+    app = create_app(model_path=model_path, trusted_root=tmp_path, max_payload_bytes=1024)
+    client = TestClient(app)
+
+    # 1. Valid chunked request WITHOUT Content-Length within 1024 bytes -> 200
+    valid_bytes = json.dumps({"record": VALID_SAMPLE, "include_explanation": False}).encode("utf-8")
+
+    def small_chunks():
+        for i in range(0, len(valid_bytes), 32):
+            yield valid_bytes[i : i + 32]
+
+    r_ok = client.post(
+        "/predict",
+        content=small_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_ok.status_code == 200
+
+    # 2. Oversized chunked request WITHOUT Content-Length returns 413
+    def huge_chunks():
+        for _ in range(20):
+            yield b"x" * 256
+
+    r_413 = client.post(
+        "/predict/batch",
+        content=huge_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_413.status_code == 413
+
+    # 3. Direct ASGI streaming verification: middleware aborts BEFORE reading all chunks
+    import asyncio
+    from blood_anomaly.api import PayloadLimitMiddleware
+
+    chunks_read = 0
+    sent_messages: list[dict] = []
+
+    async def dummy_app(scope, receive, send):
+        raise AssertionError("Downstream app must not run on oversized chunked stream")
+
+    async def fake_receive():
+        nonlocal chunks_read
+        chunks_read += 1
+        return {"type": "http.request", "body": b"y" * 256, "more_body": chunks_read < 100}
+
+    async def fake_send(msg):
+        sent_messages.append(msg)
+
+    mw = PayloadLimitMiddleware(dummy_app, max_payload_bytes=1024)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/predict/batch",
+        "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
+    }
+    asyncio.run(mw(scope, fake_receive, fake_send))
+    assert sent_messages[0]["status"] == 413
+    assert chunks_read == 5  # 5 * 256 = 1280 > 1024; stopped reading remaining 95 chunks!
+
+    # 4. Invalid negative Content-Length -> 400
+    r_400 = client.post(
+        "/predict",
+        content=valid_bytes,
+        headers={"Content-Type": "application/json", "Content-Length": "-5"},
+    )
+    assert r_400.status_code == 400
+
+

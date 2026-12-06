@@ -14,9 +14,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import (
     BIOCHEMICAL_FEATURES,
@@ -98,6 +99,99 @@ class BatchPredictRequest(BaseModel):
     include_explanation: bool = False
 
 
+class PayloadLimitMiddleware:
+    """Pure-ASGI streaming body-size limiter (handles Content-Length & chunked streams).
+
+    Reads incoming HTTP request chunks incrementally up to ``max_payload_bytes`` and
+    immediately returns HTTP 413 as soon as cumulative bytes exceed the limit,
+    without buffering unbounded chunked payloads in memory or letting FastAPI
+    convert stream errors into HTTP 400.
+    """
+
+    def __init__(self, app: ASGIApp, max_payload_bytes: int) -> None:
+        self.app = app
+        self.max_payload_bytes = max_payload_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        for header_name, header_val in scope.get("headers", []):
+            if header_name.lower() == b"content-length":
+                try:
+                    declared = int(header_val.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                    await resp(scope, receive, send)
+                    return
+                if declared < 0:
+                    resp = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+                    await resp(scope, receive, send)
+                    return
+                if declared > self.max_payload_bytes:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": (
+                                f"Request payload exceeds maximum limit of "
+                                f"{self.max_payload_bytes} bytes."
+                            )
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        if scope.get("method", "GET").upper() in {"GET", "HEAD", "OPTIONS"}:
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        received_bytes = 0
+        disconnected = False
+
+        while True:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                disconnected = True
+                break
+            if msg_type != "http.request":
+                continue
+            chunk = message.get("body", b"")
+            if chunk:
+                received_bytes += len(chunk)
+                if received_bytes > self.max_payload_bytes:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": (
+                                f"Request payload exceeds maximum limit of "
+                                f"{self.max_payload_bytes} bytes."
+                            )
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+                chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+
+        full_body = b"".join(chunks)
+        body_sent = False
+
+        async def replay_receive() -> Message:
+            nonlocal body_sent
+            if disconnected:
+                return {"type": "http.disconnect"}
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+
 def create_app(
     model_path: str | Path | None = None,
     trusted_root: str | Path | None = None,
@@ -120,31 +214,7 @@ def create_app(
         version=predictor.metadata.get("artifact_version", "2.0.0"),
         description=NON_DIAGNOSTIC_DISCLAIMER,
     )
-
-    @app.middleware("http")
-    async def enforce_payload_limit(request: Request, call_next: Any) -> Any:
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > max_payload_bytes:
-                    return JSONResponse(
-                        status_code=413,
-                        content={
-                            "detail": f"Request payload exceeds maximum limit of {max_payload_bytes} bytes."
-                        },
-                    )
-            except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
-
-        body = await request.body()
-        if len(body) > max_payload_bytes:
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "detail": f"Request payload exceeds maximum limit of {max_payload_bytes} bytes."
-                },
-            )
-        return await call_next(request)
+    app.add_middleware(PayloadLimitMiddleware, max_payload_bytes=max_payload_bytes)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
